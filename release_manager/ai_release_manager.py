@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -23,9 +24,8 @@ def http_get(url, timeout=5):
     started = time.perf_counter()
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
-            body = response.read(512)
             elapsed_ms = (time.perf_counter() - started) * 1000
-            return {"ok": 200 <= response.status < 400, "status": response.status, "latency_ms": elapsed_ms, "body": body.decode("utf-8", "ignore")}
+            return {"ok": 200 <= response.status < 400, "status": response.status, "latency_ms": elapsed_ms}
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - started) * 1000
         return {"ok": False, "status": 0, "latency_ms": elapsed_ms, "error": str(exc)}
@@ -41,13 +41,15 @@ def prometheus_query(prometheus_url, query):
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:
         return None
-    values = payload.get("data", {}).get("result", [])
-    if not values:
-        return 0.0
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        return None
     try:
-        return float(values[0]["value"][1])
+        values = [float(sample["value"][1]) for sample in payload["data"]["result"]]
     except (KeyError, ValueError, TypeError, IndexError):
         return None
+    if not values or not all(math.isfinite(value) and value >= 0 for value in values):
+        return None
+    return max(values)
 
 
 def set_canary_weight(app, weight, namespace):
@@ -123,7 +125,7 @@ def promote(app, namespace, canary_image):
 def deterministic_score(app, namespace, public_url, prometheus_url):
     health_samples = [http_get(public_url) for _ in range(5)]
     failed = [sample for sample in health_samples if not sample["ok"]]
-    p95_latency = sorted(sample["latency_ms"] for sample in health_samples)[int(len(health_samples) * 0.95) - 1]
+    p95_latency = sorted(sample["latency_ms"] for sample in health_samples)[math.ceil(len(health_samples) * 0.95) - 1]
 
     restarts = prometheus_query(
         prometheus_url,
@@ -153,12 +155,17 @@ def deterministic_score(app, namespace, public_url, prometheus_url):
         score -= 40
         reasons.append(f"ML anomaly score {anomaly_score:.2f} exceeded 0.75")
 
+    metrics = {"restarts": restarts, "unavailable": unavailable, "anomaly_score": anomaly_score}
+    missing = [name for name, value in metrics.items() if value is None]
+    if missing:
+        reasons.append("Required Prometheus signals missing or invalid: " + ", ".join(missing))
+
     return {
         "score": max(score, 0),
-        "pass": score >= 90,
+        "pass": score >= 90 and not missing,
         "reasons": reasons or ["deterministic checks passed"],
         "samples": health_samples,
-        "prometheus": {"restarts": restarts, "unavailable": unavailable, "anomaly_score": anomaly_score},
+        "prometheus": metrics,
     }
 
 
@@ -207,7 +214,16 @@ def main():
     parser.add_argument("--argocd-app", default=os.getenv("ARGOCD_APP", ""))
     args = parser.parse_args()
 
-    weights = [int(weight.strip()) for weight in args.weights.split(",") if weight.strip()]
+    try:
+        weights = [int(weight.strip()) for weight in args.weights.split(",")]
+    except ValueError:
+        parser.error("--weights must be a comma-separated list of integers")
+    if weights != sorted(set(weights)) or any(not 1 <= weight <= 100 for weight in weights):
+        parser.error("--weights must be strictly increasing values from 1 to 100")
+    if args.analysis_seconds <= 0:
+        parser.error("--analysis-seconds must be positive")
+    if not args.prometheus_url:
+        parser.error("Provide --prometheus-url or PROMETHEUS_URL before starting a canary")
     print(f"Preparing canary {args.app} with image {args.canary_image}")
     annotate_argocd_app(args.argocd_app, "canary-started", f"{args.app} canary image {args.canary_image}")
     kubectl(["-n", args.namespace, "scale", f"deployment/{args.app}-canary", "--replicas=1"])
