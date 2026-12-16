@@ -1,5 +1,15 @@
 # AI Canary Deployment Release Platform
 
+## Release evidence
+
+Review the [runtime source](https://github.com/nolet7/ai-canary-deployment/tree/main) and [validation entry point](https://github.com/nolet7/ai-canary-deployment/blob/main/tests/test_release_manager.py).
+
+The controller rejects missing, empty, and invalid Prometheus signals before allowing promotion. Automated tests cover invalid rollout configuration and peak latency within a five-probe window.
+
+Validate that metrics reflect canary traffic on the target cluster. Demonstrate image provenance, an approved rollout, and a timed rollback before using the controller for production changes.
+
+Set `PROMETHEUS_URL` to the monitoring endpoint before starting a rollout. A missing signal stops promotion.
+
 This repo deploys the `ai-architecture-platform/app` applications to Kubernetes and adds AI-assisted release management around Kayenta-style canary analysis.
 
 It is designed for Lateef's local cluster:
